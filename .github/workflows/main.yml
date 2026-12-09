@@ -1,9 +1,16 @@
-name: CryptoPilot AI V4
+name: CryptoPilot AI V5
 
 on:
-  schedule:
-    - cron: '3-59/5 * * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Mode analyse
+        required: false
+        default: manual
+        type: choice
+        options:
+          - manual
+          - auto
 
 permissions:
   contents: read
@@ -17,10 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Analyse CryptoPilot V4
+      - name: Analyse CryptoPilot V5
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANALYSIS_MODE: ${{ inputs.mode }}
         run: |
           python - <<'PY'
           import os
@@ -28,6 +36,7 @@ jobs:
           import urllib.request
           import urllib.parse
           import time
+          from datetime import datetime, timezone
 
           pairs = {
               "Bitcoin": "XBTEUR",
@@ -57,7 +66,7 @@ jobs:
 
           messages = []
           errors = []
-          manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+          manual = os.getenv("ANALYSIS_MODE", "manual") == "manual"
 
           for name, pair in pairs.items():
               try:
@@ -76,7 +85,9 @@ jobs:
                   if len(rows) < 50:
                       raise RuntimeError()
 
-                  if time.time()-float(rows[-1][0]) > 900:
+                  candle_age = time.time()-float(rows[-1][0])-300
+
+                  if candle_age < 0 or candle_age > 600:
                       raise RuntimeError()
 
                   prices = [float(row[4]) for row in rows]
@@ -107,20 +118,27 @@ jobs:
                   if change > 0:
                       score += 15
 
-                  if strength >= 70:
-                      signal = "🟠 Surachat possible"
-                  elif bearish:
-                      signal = "🔴 Croisement baissier"
-                  elif score >= 80:
-                      signal = "🟢 Configuration a etudier"
-                  elif fast < slow:
-                      signal = "🔴 Tendance faible"
+                  buy = bullish and score >= 80 and strength < 70
+                  sell = bearish
+
+                  if buy:
+                      signal = "🟢 SIGNAL ACHAT POTENTIEL"
+                      reason = "Croisement haussier et indicateurs favorables"
+                  elif sell:
+                      signal = "🔴 SIGNAL SORTIE POTENTIELLE"
+                      reason = "Croisement baissier des moyennes mobiles"
                   else:
-                      signal = "🟡 Attendre / surveiller"
+                      signal = "⚪ AUCUN SIGNAL"
+                      reason = "Conditions non reunies"
 
                   trend = "Haussiere" if fast > slow else "Baissiere" if fast < slow else "Neutre"
 
-                  if manual or bullish or bearish:
+                  candle = datetime.fromtimestamp(
+                      float(rows[-1][0])+300,
+                      timezone.utc
+                  ).strftime("%d/%m/%Y %H:%M UTC")
+
+                  if manual or ((buy or sell) and candle_age < 300):
                       message = (
                           f"{name.upper()}\n"
                           f"{signal}\n\n"
@@ -129,7 +147,9 @@ jobs:
                           f"RSI : {strength:.1f}\n"
                           f"Volume relatif : {volume:.2f}x\n"
                           f"Variation 5 min : {change:+.2f}%\n"
-                          f"Tendance : {trend}"
+                          f"Tendance : {trend}\n"
+                          f"Raison : {reason}\n"
+                          f"Bougie : {candle}"
                       )
                       messages.append(message)
 
@@ -140,18 +160,18 @@ jobs:
 
           if manual:
               messages.insert(0,"Rapport manuel du marche")
-
-          if errors:
-              messages.append("Donnees indisponibles : "+", ".join(errors))
+              if errors:
+                  messages.append("Donnees indisponibles : "+", ".join(errors))
 
           if messages:
               token = os.environ["TELEGRAM_BOT_TOKEN"]
               chat = os.environ["TELEGRAM_CHAT_ID"]
 
-              text = "📊 CryptoPilot AI V4\n\n"
+              text = "📊 CryptoPilot AI V5\n\n"
               text += "\n\n──────────\n\n".join(messages)
-              text += "\n\nSimulation uniquement."
-              text += "\nScore non valide par backtest."
+              text += "\n\nCapital de reference fictif : 100 EUR"
+              text += "\nSimulation uniquement."
+              text += "\nSignal experimental non valide par backtest."
               text += "\nAucun ordre automatique."
 
               payload = urllib.parse.urlencode({
@@ -170,6 +190,9 @@ jobs:
               except Exception:
                   raise SystemExit("Echec notification Telegram") from None
 
+          else:
+              print("Aucun signal detecte.")
+
           if errors:
-              raise SystemExit("Analyse partielle : donnees indisponibles")
+              raise SystemExit("Analyse partielle : "+", ".join(errors))
           PY

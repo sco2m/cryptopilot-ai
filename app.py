@@ -233,3 +233,27 @@ if log:
     st.download_button('Exporter mon historique CSV', history.to_csv(index=False).encode('utf-8-sig'), 'historique_cryptopilot.csv', 'text/csv')
 else: st.caption('Aucune transaction fictive pour le moment.')
 st.caption('Actualisation toutes les 5 minutes pendant une session active. Pas de notifications ni de surveillance garantie en arrière-plan. Signaux techniques non validés par backtest.')
+
+st.divider()
+st.subheader("🔔 Notifications Telegram")
+
+if st.button("Envoyer une notification test"):
+    try:
+        token = st.secrets["TELEGRAM_BOT_TOKEN"]
+        chat_id = st.secrets["TELEGRAM_CHAT_ID"]
+
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": "🚀 CryptoPilot AI : notification test réussie !"
+            },
+            timeout=10
+        )
+
+        if response.ok:
+            st.success("Notification envoyée !")
+        else:
+            st.error("Échec de l'envoi Telegram.")
+    except Exception:
+        st.error("Vérifie la configuration Telegram.")

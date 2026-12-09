@@ -1,4 +1,4 @@
-name: CryptoPilot AI
+name: CryptoPilot AI V4
 
 on:
   schedule:
@@ -8,12 +8,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cryptopilot
+  cancel-in-progress: false
+
 jobs:
   analyse:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Analyse crypto
+      - name: Analyse CryptoPilot V4
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -23,6 +27,7 @@ jobs:
           import json
           import urllib.request
           import urllib.parse
+          import time
 
           pairs = {
               "Bitcoin": "XBTEUR",
@@ -37,44 +42,134 @@ jobs:
                   result += (value-result)*2/(n+1)
               return result
 
+          def rsi(values, n=14):
+              changes = [b-a for a,b in zip(values, values[1:])]
+              gains = [max(x,0) for x in changes]
+              losses = [max(-x,0) for x in changes]
+              gain = sum(gains[:n])/n
+              loss = sum(losses[:n])/n
+              for g,l in zip(gains[n:], losses[n:]):
+                  gain = (gain*(n-1)+g)/n
+                  loss = (loss*(n-1)+l)/n
+              if loss == 0:
+                  return 100 if gain > 0 else 50
+              return 100-100/(1+gain/loss)
+
           messages = []
+          errors = []
+          manual = os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
           for name, pair in pairs.items():
-              url = "https://api.kraken.com/0/public/OHLC"
-              url += "?pair=" + pair + "&interval=5"
-              with urllib.request.urlopen(url, timeout=15) as r:
-                  data = json.load(r)
-              if data["error"]:
-                  raise RuntimeError("Erreur Kraken")
-              rows = next(v for k,v in data["result"].items() if k != "last")
-              prices = [float(row[4]) for row in rows[:-1]]
-              if len(prices) < 50:
-                  continue
-              fast = ema(prices, 9)
-              slow = ema(prices, 21)
-              old_fast = ema(prices[:-1], 9)
-              old_slow = ema(prices[:-1], 21)
+              try:
+                  url = "https://api.kraken.com/0/public/OHLC"
+                  url += "?pair="+pair+"&interval=5"
 
-              if old_fast <= old_slow and fast > slow:
-                  messages.append(f"🟢 {name}: croisement haussier\nPrix: {prices[-1]:.4f} EUR")
-              elif old_fast >= old_slow and fast < slow:
-                  messages.append(f"🔴 {name}: croisement baissier\nPrix: {prices[-1]:.4f} EUR")
+                  with urllib.request.urlopen(url, timeout=15) as response:
+                      data = json.load(response)
 
-          if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-              messages.insert(0, "Test CryptoPilot AI : analyse Kraken terminee.")
+                  if data["error"]:
+                      raise RuntimeError()
+
+                  rows = next(v for k,v in data["result"].items() if k != "last")
+                  rows = rows[:-1]
+
+                  if len(rows) < 50:
+                      raise RuntimeError()
+
+                  if time.time()-float(rows[-1][0]) > 900:
+                      raise RuntimeError()
+
+                  prices = [float(row[4]) for row in rows]
+                  volumes = [float(row[6]) for row in rows]
+
+                  price = prices[-1]
+                  fast = ema(prices,9)
+                  slow = ema(prices,21)
+                  old_fast = ema(prices[:-1],9)
+                  old_slow = ema(prices[:-1],21)
+                  strength = rsi(prices)
+
+                  average = sum(volumes[-21:-1])/20
+                  volume = volumes[-1]/average if average else 0
+                  change = (price/prices[-2]-1)*100
+
+                  bullish = old_fast <= old_slow and fast > slow
+                  bearish = old_fast >= old_slow and fast < slow
+
+                  score = 0
+
+                  if fast > slow:
+                      score += 40
+                  if 50 <= strength <= 65:
+                      score += 25
+                  if volume >= 1.5 and change > 0:
+                      score += 20
+                  if change > 0:
+                      score += 15
+
+                  if strength >= 70:
+                      signal = "🟠 Surachat possible"
+                  elif bearish:
+                      signal = "🔴 Croisement baissier"
+                  elif score >= 80:
+                      signal = "🟢 Configuration a etudier"
+                  elif fast < slow:
+                      signal = "🔴 Tendance faible"
+                  else:
+                      signal = "🟡 Attendre / surveiller"
+
+                  trend = "Haussiere" if fast > slow else "Baissiere" if fast < slow else "Neutre"
+
+                  if manual or bullish or bearish:
+                      message = (
+                          f"{name.upper()}\n"
+                          f"{signal}\n\n"
+                          f"Prix cloture : {price:.4f} EUR\n"
+                          f"Score technique : {score}/100\n"
+                          f"RSI : {strength:.1f}\n"
+                          f"Volume relatif : {volume:.2f}x\n"
+                          f"Variation 5 min : {change:+.2f}%\n"
+                          f"Tendance : {trend}"
+                      )
+                      messages.append(message)
+
+              except Exception:
+                  errors.append(name)
+
+              time.sleep(1)
+
+          if manual:
+              messages.insert(0,"Rapport manuel du marche")
+
+          if errors:
+              messages.append("Donnees indisponibles : "+", ".join(errors))
 
           if messages:
               token = os.environ["TELEGRAM_BOT_TOKEN"]
               chat = os.environ["TELEGRAM_CHAT_ID"]
-              text = "📊 CryptoPilot AI\n\n" + "\n\n".join(messages)
-              text += "\n\nSignal indicatif. Simulation uniquement."
-              payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+
+              text = "📊 CryptoPilot AI V4\n\n"
+              text += "\n\n──────────\n\n".join(messages)
+              text += "\n\nSimulation uniquement."
+              text += "\nScore non valide par backtest."
+              text += "\nAucun ordre automatique."
+
+              payload = urllib.parse.urlencode({
+                  "chat_id": chat,
+                  "text": text
+              }).encode()
+
               try:
                   with urllib.request.urlopen(
                       f"https://api.telegram.org/bot{token}/sendMessage",
-                      data=payload, timeout=15
-                  ) as r:
-                      if not json.load(r).get("ok"):
+                      data=payload,
+                      timeout=15
+                  ) as response:
+                      if not json.load(response).get("ok"):
                           raise RuntimeError()
               except Exception:
                   raise SystemExit("Echec notification Telegram") from None
+
+          if errors:
+              raise SystemExit("Analyse partielle : donnees indisponibles")
           PY

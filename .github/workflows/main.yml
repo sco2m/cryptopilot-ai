@@ -1,0 +1,80 @@
+name: CryptoPilot AI
+
+on:
+  schedule:
+    - cron: '3-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Analyse crypto
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+
+          pairs = {
+              "Bitcoin": "XBTEUR",
+              "Ethereum": "ETHEUR",
+              "Solana": "SOLEUR",
+              "XRP": "XRPEUR"
+          }
+
+          def ema(values, n):
+              result = values[0]
+              for value in values[1:]:
+                  result += (value-result)*2/(n+1)
+              return result
+
+          messages = []
+          for name, pair in pairs.items():
+              url = "https://api.kraken.com/0/public/OHLC"
+              url += "?pair=" + pair + "&interval=5"
+              with urllib.request.urlopen(url, timeout=15) as r:
+                  data = json.load(r)
+              if data["error"]:
+                  raise RuntimeError("Erreur Kraken")
+              rows = next(v for k,v in data["result"].items() if k != "last")
+              prices = [float(row[4]) for row in rows[:-1]]
+              if len(prices) < 50:
+                  continue
+              fast = ema(prices, 9)
+              slow = ema(prices, 21)
+              old_fast = ema(prices[:-1], 9)
+              old_slow = ema(prices[:-1], 21)
+
+              if old_fast <= old_slow and fast > slow:
+                  messages.append(f"🟢 {name}: croisement haussier\nPrix: {prices[-1]:.4f} EUR")
+              elif old_fast >= old_slow and fast < slow:
+                  messages.append(f"🔴 {name}: croisement baissier\nPrix: {prices[-1]:.4f} EUR")
+
+          if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              messages.insert(0, "Test CryptoPilot AI : analyse Kraken terminee.")
+
+          if messages:
+              token = os.environ["TELEGRAM_BOT_TOKEN"]
+              chat = os.environ["TELEGRAM_CHAT_ID"]
+              text = "📊 CryptoPilot AI\n\n" + "\n\n".join(messages)
+              text += "\n\nSignal indicatif. Simulation uniquement."
+              payload = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+              try:
+                  with urllib.request.urlopen(
+                      f"https://api.telegram.org/bot{token}/sendMessage",
+                      data=payload, timeout=15
+                  ) as r:
+                      if not json.load(r).get("ok"):
+                          raise RuntimeError()
+              except Exception:
+                  raise SystemExit("Echec notification Telegram") from None
+          PY

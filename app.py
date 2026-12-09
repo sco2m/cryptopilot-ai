@@ -20,7 +20,7 @@ REFRESH_MS = 5 * 60 * 1000
 
 st.set_page_config(page_title=APP_NAME, page_icon="📈", layout="wide")
 st.title("📈 CryptoPilot AI")
-st.caption("Prototype V2 • Données publiques Kraken • Simulation uniquement • Aucun ordre réel")
+st.caption("Prototype V3 • Données publiques Kraken • Simulation uniquement • Aucun ordre réel")
 
 st_autorefresh(interval=REFRESH_MS, key="market_refresh")
 if "paper_cash" not in st.session_state:
@@ -41,7 +41,7 @@ def fetch_ohlc(pair: str):
         BASE_URL,
         params={"pair": pair, "interval": 5},
         timeout=15,
-        headers={"User-Agent": "CryptoPilotAI-V2/1.0"},
+        headers={"User-Agent": "CryptoPilotAI-V3/1.0"},
     )
     response.raise_for_status()
     payload = response.json()
@@ -114,6 +114,9 @@ if st.button("↻ Actualiser les données maintenant"):
     st.cache_data.clear()
     st.rerun()
 
+st.subheader("Classement technique")
+ranking_slot = st.empty()
+alert_slot = st.empty()
 st.subheader("Marchés surveillés")
 cards = st.columns(2)
 results = {}
@@ -145,6 +148,31 @@ for idx, (name, pair) in enumerate(PAIRS.items()):
         except Exception as exc:
             st.error(f"Données indisponibles pour {name} : {exc}")
 
+ranking = []
+alerts = []
+for n, d in results.items():
+    last = d.iloc[-1]
+    age = (datetime.now(timezone.utc)-last['time'].to_pydatetime()).total_seconds()
+    if not 0 <= age <= 900 or not math.isfinite(float(last['rsi'])):
+        continue
+    status, _, _ = classify(d)
+    score = 0
+    score += 40 if last['ema9'] > last['ema21'] else 0
+    score += 30 if 45 <= last['rsi'] <= 68 else 0
+    score += 20 if last['vol_ratio'] >= 1 else 0
+    score += 10 if last['close'] > last['ema9'] else 0
+    ranking.append({'Crypto':n,'Score technique / 100':score,'Signal':status})
+    if status.startswith(('ACHAT','VENTE')):
+        alerts.append(f'{n} : {status}')
+if ranking:
+    ranking_slot.dataframe(pd.DataFrame(ranking).sort_values('Score technique / 100',ascending=False),hide_index=True)
+else:
+    ranking_slot.warning('Aucune donnée récente exploitable pour le classement.')
+if alerts:
+    alert_slot.info('Alertes dans l’application : ' + ' | '.join(alerts))
+else:
+    alert_slot.caption('Aucun signal achat/vente récent.')
+st.caption('Score heuristique : tendance 40, RSI 30, volume 20, cours au-dessus EMA9 10. Ce score ne représente pas une probabilité de gain.')
 st.divider()
 st.subheader('Portefeuille fictif — 100 € au départ')
 st.caption('Simulation manuelle au dernier cours clôturé. Frais hypothétiques de 0,40 % par transaction, sans spread ni glissement. Historique limité à cette session : fermer ou recharger la page peut le perdre.')
@@ -165,13 +193,13 @@ if results:
     amount = st.number_input('Budget fictif, frais inclus (€)', min_value=1.0, value=10.0, step=1.0)
     stop = st.number_input('Seuil de perte illustratif (%)', min_value=0.1, max_value=99.0, value=2.0)
     target = st.number_input('Objectif illustratif (%)', min_value=0.1, max_value=1000.0, value=4.0)
-    st.caption('Seuils modifiables, non optimisés et sans exécution automatique.')
+    st.caption('Seuils enregistrés lors de chaque achat (le dernier achat remplace les seuils de la position). Non optimisés, sans exécution automatique.')
     if name not in fresh:
         st.warning('Cours trop ancien : transactions fictives bloquées.')
     if st.button('Simuler un achat', disabled=name not in fresh or amount > cash):
         qty = amount / (1+FEE) / price
         old = positions.get(name, {'qty':0., 'cost':0.})
-        positions[name] = {'qty':old['qty']+qty, 'cost':old['cost']+amount}
+        positions[name] = {'qty':old['qty']+qty, 'cost':old['cost']+amount, 'stop':stop, 'target':target}
         st.session_state.paper_cash -= amount
         log.append({'Date UTC':datetime.now(timezone.utc).isoformat(timespec='seconds'), 'Actif':name,'Action':'Achat','Montant net (€)':-amount,'Frais (€)':amount*FEE/(1+FEE),'Résultat réalisé (€)':None})
         st.rerun()
@@ -183,6 +211,8 @@ if results:
         del positions[name]
         st.rerun()
     if pos:
+        stop = pos.get('stop', stop)
+        target = pos.get('target', target)
         basis = pos['cost']/pos['qty']/(1-FEE)
         st.write(f'Prix de revient avec frais aller-retour : {basis:.4f} €')
         st.write(f'Seuil indicatif : {basis*(1-stop/100):.4f} € | Objectif : {basis*(1+target/100):.4f} €')
@@ -190,7 +220,13 @@ if results:
         elif price >= basis*(1+target/100): st.info('Objectif indicatif atteint.')
 for n,p in positions.items():
     st.write(f"{n} : {p['qty']:.8f} unités — coût {p['cost']:.2f} €")
-    if n in prices: st.write(f"Résultat latent net estimé : {p['qty']*prices[n]*(1-FEE)-p['cost']:+.2f} €")
+    if n in prices:
+        pnl = p['qty']*prices[n]*(1-FEE)-p['cost']
+        st.write(f"Résultat latent net estimé : {pnl:+.2f} €")
+        pct = 100*pnl/p['cost']
+        if n not in fresh: st.warning(f'{n} : cours ancien, seuil non vérifiable.')
+        elif pct <= -p.get('stop',2): st.warning(f'{n} : seuil de perte atteint ({pct:.2f} %). Aucune vente automatique.')
+        elif pct >= p.get('target',4): st.info(f'{n} : objectif atteint ({pct:.2f} %). Aucune vente automatique.')
 if log:
     history = pd.DataFrame(log)
     st.dataframe(history, hide_index=True)
